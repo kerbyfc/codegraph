@@ -46,6 +46,8 @@ const fill = (unit, head = '', tail = '', size = bytes) => {
 /** How many units of about `each` bytes fill the size. */
 const count = (each) => Math.max(1, Math.floor(bytes / each));
 const one = (path, text) => ({ files: { [path]: text }, main: path });
+/** A Godot project of one large script. */
+const gd = (unit, head, tail = '', size = bytes) => ({ files: { 'project.godot': '[application]\n', 'big.gd': fill(unit, head, tail, size) }, main: 'big.gd' });
 /** Small files of one language, `file(i)` each, until they hold the size between them. */
 const namesakes = (extension, file) => {
   const files = {};
@@ -90,6 +92,26 @@ const CASES = {
     'src/Unit1.dfm': fill((i) => `  object Button${i}: TButton\n    Left = ${i}\n    Caption = 'B${i}'\n    OnClick = ButtonClick\n  end\n`, 'object Form1: TForm1\n  Caption = \'Form1\'\n', 'end\n'),
   }, main: 'src/Unit1.dfm' }),
   'luau/mixed': () => one('src/big.luau', fill((i) => `local function thing${i}(name: string): string\n  local value = helper(name)\n  return thing${p(i)}(value)\nend\n\n`, 'local function helper(x: string): string\n  return x\nend\n\n')),
+  'gdscript/members': () => gd((i) => `func thing${i}(name: String) -> Big:\n\tvar value := helper(name)\n\treturn value.thing${p(i)}(name)\n\n`, 'class_name Big\nextends Node\n\nfunc helper(x: String) -> Big:\n\treturn self\n\n'),
+  // One body: a local a line that is read once, then calls on what fields hold.
+  'gdscript/locals': () => gd((i) => `\tvar value${i} := helper()\n\tvalue${i}.helper()\n`, 'class_name Big\nextends Node\n\nfunc helper() -> Big:\n\treturn self\n\nfunc run():\n'),
+  // One name in every method, read by its value unless it is assigned again there.
+  'gdscript/reassigned': () => gd((i) => `func thing${i}():\n\tvar value = Big.new()\n\tvalue.helper()\n\tfield${i} = value\n${i % 2 ? '\tvalue = null\n' : '\tvalue = 1\n'}\n`, 'class_name Big\nextends Node\n\nfunc helper():\n\tpass\n\n'),
+  'gdscript/calls': () => gd((i) => `\titems[${i}].next.helper()\n`, 'class_name Big\nextends Node\n\nvar next: Big\nvar items: Array[Big] = []\n\nfunc helper():\n\tpass\n\nfunc run():\n'),
+  'gdscript/checks': () => gd((i) => `\telif node is Big and node.thing == ${i}:\n\t\tnode.helper()\n`, 'class_name Big\nextends Node\n\nvar thing := 0\n\nfunc helper():\n\tpass\n\nfunc run(node: Node):\n\tif node == null:\n\t\tpass\n'),
+  'gdscript/fields': () => gd((i) => `var value${i}: Big = value${p(i)}.next\n`, 'class_name Big\nextends Node\n\nvar next: Big\n'),
+  'gdscript/inferred': () => gd((i) => `var value${i} := value${p(i)}.next\n`, 'class_name Big\nextends Node\n\nvar next: Big\n', 'func run():\n\tvalue9.run()\n'),
+  // A table of the methods it runs, and one of data.
+  'gdscript/callables': () => gd((i) => `\t{"name": ${i}, "run": helper, "undo": helper.bind(${i})},\n`, 'class_name Big\nextends Node\n\nfunc helper(x = 0):\n\tpass\n\nvar rows = [\n', ']\n'),
+  'gdscript/signals': () => gd((i) => `signal hit${i}\nfunc on${i}():\n\thit${i}.connect(on${p(i)})\n\thit${i}.emit()\n`, 'class_name Big\nextends Node\n\n'),
+  'gdscript/inner': () => gd((i) => `class Inner${i}:\n\textends Inner${i ? i - 1 : 'Base'}\n\tfunc go() -> Inner${i}:\n\t\treturn go()\n`, 'class_name Big\nextends Node\n\nclass InnerBase:\n\tfunc go():\n\t\tpass\n'),
+  'gdscript/overrides': () => ({ files: {
+    'project.godot': '[application]\n',
+    'big.gd': fill((i) => `func thing${i}():\n\tpass\n\n`, 'class_name Big\nextends Node\n\n', '', bytes / 2),
+    'bigger.gd': fill((i) => `func thing${i}():\n\tsuper()\n\n`, 'class_name Bigger\nextends Big\n\n', '', bytes / 2),
+  }, main: 'big.gd' }),
+  'gdscript/hex': () => gd(() => '', `extends Node\n\nconst BLOB = "${hex()}"\n`, 'func use():\n\treturn BLOB.length()\n', 0),
+  'gdscript/comments': () => gd((i) => `# Line ${i} of what this script is about.\n`, 'extends Node\n\nfunc use():\n\tpass\n\n'),
   'cfml/script': () => one('src/Big.cfc', fill((i) => `  public string function thing${i}(required string name) {\n    var value = helper(name);\n    return thing${p(i)}(value);\n  }\n\n`, 'component {\n  public string function helper(required string x) {\n    return x;\n  }\n\n', '}\n')),
   'cfml/tags': () => one('src/Big.cfc', fill((i) => `  <cffunction name="thing${i}" access="public" returntype="string">\n    <cfargument name="name" type="string" required="true">\n    <cfset var value = helper(arguments.name)>\n    <cfreturn thing${p(i)}(value)>\n  </cffunction>\n\n`, '<cfcomponent>\n  <cffunction name="helper" access="public" returntype="string">\n    <cfargument name="x" type="string" required="true">\n    <cfreturn arguments.x>\n  </cffunction>\n\n', '</cfcomponent>\n')),
   'cobol/paragraphs': () => one('src/BIG.cbl', fill((i) => `       PARA-${i}.\n           PERFORM PARA-${p(i)}.\n           DISPLAY "X${i}".\n`, '       IDENTIFICATION DIVISION.\n       PROGRAM-ID. BIG.\n       PROCEDURE DIVISION.\n       MAIN-PARA.\n           PERFORM PARA-0.\n           STOP RUN.\n')),
