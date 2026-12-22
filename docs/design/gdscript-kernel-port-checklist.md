@@ -81,15 +81,14 @@ dialect, no preParse.
    ONE `visit` implementing `dispatchNode`'s hook-first rule, the hook, the
    body walk, `extractFunction` / `extractMethod` / `extractClass` as they run
    for GDScript, and `expression` shared by both walks.
-4. **Tree ancestors are tracked, not asked for.** `receiverName`
-   (gdscript.ts:80-122) climbs `.parent` from every attribute call; native
+4. **Tree ancestors are tracked, not asked for.** `namedType`
+   climbs `.parent` from every receiver; native
    `Node::parent()` re-descends from the root. The walker keeps an explicit
    ancestor path (`path`, pushed on every descent, the hook's level-skipping
    descents into a class body, an initializer or an accessor block included)
    and walks THAT. Identical answers.
-5. **The `super` owner is the stack top.** The reference finds it with
-   `ctx.nodes.find(id === top)` (gdscript.ts:217), a scan of every node made
-   so far for every `super(...)`; the walker keeps the top's kind and name on
+5. **The `super` owner is the stack top.** The reference finds it by
+   its id, from the last node made; the walker keeps the top's kind and name on
    its own scope stack.
 6. **JS string semantics, ported** (§Text semantics).
 7. **A tree with an error is read, not deferred**: policy `All` in
@@ -184,7 +183,7 @@ refs are each strictly walk-ordered.
   (:332-357): kind `property` when a `setget` field is present, `constant` for
   `const`, `field` otherwise; signature = the statement's text up to the first
   `\r?\n`; a signal gets `decorators: ['signal']`; returnType =
-  `loadedPath(value) ?? bindingType(node)` when non-empty (below). The `value`
+  `bindingType(node)` (below). The `value`
   is walked by the body walk in the enclosing scope (`walkInitializer`), then,
   for a property, each `setter` / `getter` child files a `function_ref` with
   its text, and the accessor block is body-walked with the property as the
@@ -217,53 +216,76 @@ refs are each strictly walk-ordered.
     nothing otherwise.
   - anything else: `calls <name>` (`call("m")` is `calls call`,
     `rpc("m")` is `calls rpc`).
-- **`attribute`** (`a.b()`, `a.b.c()`): for each `attribute_call` child at
-  index `i ≥ 1` whose method is an identifier, the receiver is child 0 and
-  `owner = receiverName(...)`. With no owner (not an identifier: `a()`,
-  `a[0]`, `$X`) or `i > 2`, only a `connect`'s handlers are filed. Then, in
-  order:
-  - `i == 1`, `call` / `call_deferred`, first argument not a complete literal:
-    the receiver is a callable, `calls <receiver text>`
-    (`_changed.call_deferred()` → `calls _changed`);
-  - `rpc` / `rpc_id`: `calls <receiver text>` at `i == 1`, else
-    `calls <owner>.<child 1 text>`;
-  - `i == 1`, `emit_signal` / `connect` with a non-empty literal: the signal
-    is the literal (`self`) or `<owner>.<literal>`; a connect files handlers;
-  - `emit` / `connect`: the signal is the owner at `i == 1`, else
-    `<owner>.<child 1 text>`, skipped for a connect of three or more arguments
-    (`Object.connect`); a connect files handlers;
-  - `i == 1`: `new` is `instantiates <owner>`, anything else
-    `calls <owner>.<method>`.
+  - a call of `call`, `call_deferred`, `callv`, `rpc` or `rpc_id` whose naming
+    argument is a non-empty literal also files `calls <that method>`
+    (`addNamedCall`); `Callable(...)` files no call, only its method value.
+- **`attribute`** (`a.b()`, `a.b.c()`): the type path (below) of what stands
+  before each part is carried from left to right, and each `attribute_call`
+  whose method is an identifier is filed on the path before it (`owner`).
+  Without an owner only a `connect`'s handlers are filed. In order:
+  - `call`, `call_deferred`, `callv`, `rpc`, `rpc_id`: `calls <owner>.<name>` for a
+    literal naming argument, and the part before the call as a callable held
+    there, `calls <its text>` for the first part, when no local or parameter
+    has that name, and `calls <path before it>.<its
+    text>` later on. Both are filed, since only one can be a method;
+  - `emit_signal` / `connect` with a non-empty literal: the signal is the literal
+    (`self`) or `<owner>.<literal>`; a connect files handlers;
+  - `emit` / `connect`: the signal is the owner, skipped for a connect of three
+    or more arguments (`Object.connect`); a connect files handlers;
+  - `new` is `instantiates <owner>`, anything else `calls <owner>.<method>`.
+- **A method handed on as a value** (`addMethodValue`): an identifier that names a
+  method of the script and no nearer binding, `self.m`, `other.m.bind(...)` or
+  `Callable(other, "m")`, as an argument, an item, a pair's value, an assigned or a
+  returned value, files `function_ref`. The arguments of `connect` are left to it.
 - **`addConnectHandlers`**: a literal first argument or three or more
   arguments → the handler is argument 1; otherwise argument 0, and argument 1
   too unless it is an `integer` or its text holds `\bCONNECT_`.
   **`addHandlerRef`**: `self` followed by a literal is Godot 3's
-  `(sig, self, "m")`; otherwise `callableMethod`: `m`, `self.m`, either with
-  `.bind(...)`, or `Callable(self, "m")`. A `function_ref` at the connect's
+  `(sig, self, "m")`; otherwise `callableMethod`: `m`, `self.m`, `other.m`, each maybe with
+  `.bind(...)`, or `Callable(other, "m")`. A `function_ref` at the connect's
   own position.
 
-## Receivers and binding types (gdscript.ts:62-122)
+## Type paths
 
-`receiverName(receiver, at)`: not an identifier → none; `self` / `super` as
-they are; else climb from `at`'s parent:
+The extractor sees one file, so it writes down how a receiver is reached and
+resolution (`src/resolution/gdscript.ts`) walks it through declared types.
+A path is a root and its steps:
 
-- a `for_statement` whose `left` is the name: its explicit `type`, else, for
-  an identifier collection, the collection's receiver type when it is
-  `Array[T]` (`/^Array\[(.+)\]$/`), else none — the climb stops there;
-- a `function_definition` or `lambda` whose parameter is the name: that
-  parameter's `bindingType`;
-- a `body`, `class_body` or `source`: its children from the last, skipping in
-  a `body` those that start at or after `at`; a `const_statement`, or a
-  `variable_statement` until a class has been passed, of that name gives its
-  `bindingType`;
-- a `class_definition` sets "past a class" (an inner class sees its outer
-  classes' constants, not their fields).
+| Written | Means |
+|---|---|
+| `Gun`, `Guns.Heavy`, `Array[Gun]` | a type, a class or an autoload |
+| `self`, `super` | the script's own class, its base |
+| `res://gun.gd`, `res://gun.tscn`, `uid://…` | the script, or the scene's root |
+| `$::Hand::Gun` | that node of a scene the script is on |
+| `(A\|B)` | A, or B where A is no class of the project |
+| `(A&B)` | what both are, or nothing |
+| `.member`, `.method()` | the declared type of a field, what a method returns |
+| `[]`, `[in]` | an item, and what a loop gives (a dictionary's key) |
 
-Nothing found: the name itself (a global class or autoload).
-
-`bindingType(node)`: a `type` field of kind `type`; else a non-empty
-`loadedPath(value)`; else `Name.new()` (an attribute of exactly an identifier
-and an `attribute_call` named `new`) gives `Name`; else none.
+- **`typePath(node)`**: an identifier is `namedType`; parentheses and `await` are
+  what they hold; `x as T` is `T`; a conditional is `(A&B)`, or one path when
+  they are equal or the other arm is `null`; a call of the script's own is
+  `self.name()`, of `preload` / `load` the literal path or nothing; `X.new()` is
+  `X`. Anything else is nothing. It reads through at most `MAX_TYPE_DEPTH` (8)
+  bindings and stops adding steps past `MAX_TYPE_PATH` (200) UTF-16 units.
+- **`namedType(name, at)`** climbs from `at`'s parent: `if` / `elif` (their body
+  only) and `and` (its right side) narrow by `name is T`; a `for` gives its
+  explicit type or `<collection>[in]`; a `function_definition` or `lambda` its
+  parameter; a `body`, `class_body` or `source` the last binding of that name,
+  in a `body` only one before `at`. A `class_definition` ends the climb. Nothing
+  found: the name itself, for resolution to look up in Godot's order: the class,
+  its bases, the class around it (constants and inner classes only) and that one's
+  bases, then autoloads and global classes.
+- **`bindingType(node)`**: a loaded `.gd` or `.tscn`; else the declared type, with
+  `(declared|made)` when the value is a scene node, a new object or an instanced
+  scene, as `var gun: Node2D = $Gun` may only name the engine's class; else the
+  path of the value. What comes from the value counts only for a `const`, a `:=`
+  whose value is not from a scene, or a variable that `mayChange` clears: no
+  assignment but of `null` to it, after its declaration and in its body for a
+  local, anywhere in the script (`x = `, `any.x = `) for a field. A parameter's
+  default with `=` says nothing.
+- The bindings of a scope and the methods of a script are read once a tree
+  (`bindingsIn`, `methodNames`, `assignmentsOf`), so a body of n locals costs n and not n².
 
 ## Text semantics
 
@@ -325,15 +347,6 @@ and an `attribute_call` named `new`) gives `Name`; else none.
 
 ## Quirks preserved (bugs to fix on both sides later, never in the port)
 
-- **Q2 — an empty literal stops the `??`.** `loadedPath(value) ??
-  bindingType(node)` gets `""` from `preload("")`, which is not null, so
-  `bindingType` never runs: `var x: Foo = preload("")` has no returnType, not
-  `Foo` (pinned: `EMPTY`). Receiver typing calls `bindingType` directly and
-  still reads `Foo` (`a.go()` is `calls Foo.go`).
-- **Q3 — `obj.call("m")` names no method.** The comment says the string names
-  another method, but the attribute branch then files
-  `calls <owner>.call` (`calls Node2D.call` for a typed field), and a bare
-  `call("m")` / `call_deferred("m")` is `calls call` / `calls call_deferred`.
 - **Q4 — a script whose class has no name.** The path `/` (or an empty one)
   gives `basename` nothing, so no script class is made; its top-level
   functions are then `function`s, and a broken file of that path gets the
@@ -360,8 +373,8 @@ and an `attribute_call` named `new`) gives `Name`; else none.
 
 - `torture.gd`: `class_name` and a quoted `extends` path, signals with every
   `emit` / `connect` form and the string forms, the `&"StringName"` and
-  `^"NodePath"` forms and `call` / `call_deferred` with a string (Q3), autoload calls, `preload` /
-  `load` (Q2), Godot 4 accessors, enums, constants, lambdas, `@export` /
+  `^"NodePath"` forms and `call` / `call_deferred` with a string, autoload calls, `preload` /
+  `load`, Godot 4 accessors, enums, constants, lambdas, `@export` /
   `@onready` / `@rpc`, docstrings stepping over annotations, typed receivers
   from parameters, locals, loops and outer classes, inner classes, a function
   and a class nested in a body.
@@ -408,3 +421,9 @@ same way.
   `CODEGRAPH_KERNEL=0`: byte-identical on all three projects, and on all
   four (the game client too) after the StringName / NodePath reading.
 - **No `EXTRACTION_VERSION` bump**: the graph is unchanged.
+
+**Type paths (2026-12-22, Linux)**: 1,147 of 1,147 files, 0 differences, 0
+deferrals; with `--damage 6 --scramble 20`, seed 12: 17,280 compares, 14,031 on a
+tree with an error, 0 differences, 0 kernel failures. The graphs of Lorien,
+Pixelorama, the demo projects and a private game are the same with the kernel and
+with `CODEGRAPH_KERNEL=0`.

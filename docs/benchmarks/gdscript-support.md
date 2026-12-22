@@ -4,9 +4,24 @@
 
 A script is one class, with or without `class_name`. Its methods, fields,
 properties, enums and inner classes have that owner. Calls go by that ownership,
-declared receiver types, typed array loop items, literal script imports,
-inheritance, a script's and its outer classes' constants, and enabled autoloads,
-`.gd` or `.tscn`. A named RPC call keeps the method it invokes.
+literal script imports, inheritance, a script's and its outer classes' constants,
+and enabled autoloads, `.gd` or `.tscn`, by path or by `uid://`.
+
+A receiver is followed through what the project declares, over any number of steps:
+
+- the types of fields, parameters and locals, and the return types of methods,
+  also where a variable takes them with `:=`, or with `=` while the script
+  assigns it nothing else;
+- items of a typed `Array` or `Dictionary`, by index, loop or a method like `pop_back`;
+- `as`, and `is` in an `if` or `elif` and on the right of its `and`;
+- a scene node (`$Hand/Gun`, `get_node`, `@onready`) to the script on it, and an
+  instanced scene to the script on its root.
+
+Nothing is guessed from a method's name: where a step has no declared type, there
+is no edge.
+
+A method named in a string (`call`, `call_deferred`, `callv`, `rpc`, `rpc_id`) is
+called there, and one handed on as a value (`add_undo_method(undo)`) is referenced.
 
 A signal's emissions and subscriptions are joined by the signal's declaration, so
 same-named signals in different classes stay apart. Those edges are heuristic and
@@ -16,18 +31,22 @@ when the node has no script.
 
 ## Limits
 
-- An untyped receiver is not followed, nor a chain longer than one member.
-- Engine signals, and a signal behind a chain longer than one member, are not
-  bridged. A named handler still gets a reference from where it was registered,
-  whatever comes before `connect`.
+- A receiver without a declared type anywhere on its way is not followed.
+- A call in a parameter's default value is not read.
+- Engine signals are not bridged. A named handler still gets a reference from
+  where it was registered, whatever comes before `connect`.
 - An anonymous handler has no reference.
-- An autoload written as `*uid://...` is not followed: a script's uid is in a
-  `.gd.uid` file beside it, which isn't indexed.
+- A `uid://` two files share names neither. A script's uid is read from the
+  `.gd.uid` file beside it, so an edit of only that file waits for the next sync
+  that something else starts.
+- A variable without a type that another script assigns, or `set("x", …)`, is still
+  read by its value.
 - `var x: A` and `func f(p: A) -> A` make no reference to `A`. A type is only read
   when a call on the receiver needs it.
 - Adding, removing or re-attaching a script or scene, or changing a script's
-  `class_name`, `extends`, signals or typed members, re-resolves every GDScript and
-  scene reference in the project, as what any one depends on isn't recorded.
+  `class_name`, `extends`, signals, typed members or return types, or a member of the
+  same name as one, re-resolves every GDScript and scene reference in the project,
+  as what any one depends on isn't recorded.
 - Past a name's ceiling, which is 500 references in any language, a new definition
   of that name doesn't wake them, so a sync can differ from a fresh index there.
 
@@ -35,12 +54,28 @@ when the node has no script.
 
 | Repository | Revision | `.gd` / resource files | Errors | Calls | Signal edges | Script to scene edges | Scene connections |
 |---|---|---:|---:|---:|---:|---:|---:|
-| mbrlabs/Lorien | `17e32227` | 50 / 34 | 0 | 603 | 52 | 154 | 0 |
-| Orama-Interactive/Pixelorama | `3bfdc273` | 249 / 127 | 0 | 4,320 | 156 | 1,035 | 657 |
-| godotengine/godot-demo-projects | `b761b4cd` | 461 / 671 | 0 | 1,491 | 38 | 1,864 | 571 |
+| mbrlabs/Lorien | `17e32227` | 50 / 34 | 0 | 631 | 58 | 154 | 0 |
+| Orama-Interactive/Pixelorama | `3bfdc273` | 249 / 127 | 0 | 5,717 | 226 | 1,035 | 657 |
+| godotengine/godot-demo-projects | `b761b4cd` | 461 / 672 | 0 | 1,584 | 45 | 1,891 | 571 |
 
 Lorien's `Main._save_project` reaches `ProjectManager.save_project`, and the
 multiplayer bomber's `_on_start_pressed` reaches `begin_game` and then `load_world`.
+
+## Against Godot's own analyser
+
+Godot 4.7.2 was run headless on each project and its language server asked, for
+every call of a name the project declares, where the definition is
+(`textDocument/definition`). These are the calls it answered with a method in a
+`.gd` file, and how many have an edge to that method:
+
+| Repository | Calls Godot resolves | Before type paths | Now | Edge to another method |
+|---|---:|---:|---:|---:|
+| mbrlabs/Lorien | 552 | 548 | 552 | 0 |
+| Orama-Interactive/Pixelorama | 4,745 | 3,759 | 4,723 | 4 |
+
+The other way round, 4 calls in Lorien and 35 in Pixelorama have an edge where
+Godot gives no definition: calls through a scene node, an instanced scene, an `is`
+check or an item of an array. Read one by one, all 39 reach the right method.
 
 ## Languages other than GDScript
 
@@ -73,7 +108,7 @@ match a fresh index.
 ## Not done
 
 The explore-call budget and the large-repository tier are open: the demo projects
-are the largest here, at 1,132 indexed GDScript and resource files, under the
+are the largest here, at 1,133 indexed GDScript and resource files, under the
 1,500 that tier asks for. The agent A/B below has no control-repository verdict.
 
 ## Exploratory retrieval study
