@@ -63,7 +63,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Python, Java, Go, C, Objective-C and Pascal files with syntax errors are now parsed once instead of twice, so projects with many of them, Pascal and Delphi code most of all, index faster.
 - CodeGraph now indexes GDScript and Godot's text scenes and resources, so `codegraph_explore` and `codegraph callers` follow calls through typed receivers, inheritance and autoloads, signals to their handlers, and node paths and scene connections to the scripts they reach. Thanks @cosmicnag, @i-snyder and @tien226anh. (#1218)
 - GDScript files and Godot scenes, resources and project files now parse in the native Rust engine, so indexing Godot projects is faster.
-- In Godot projects, calls are now followed through chains of fields and methods, typed arrays and dictionaries, `as` and `is`, scene nodes and instanced scenes. (#1218)
+- In Godot projects, calls are now followed through chains of fields and methods, typed arrays and dictionaries, `as` and `is`, scene nodes, instanced scenes, `uid://` paths and methods named in a string, and from a method to the ones that override it. (#1218)
 
 ### Fixes
 

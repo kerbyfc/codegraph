@@ -22,6 +22,8 @@ is no edge.
 
 A method named in a string (`call`, `call_deferred`, `callv`, `rpc`, `rpc_id`) is
 called there, and one handed on as a value (`add_undo_method(undo)`) is referenced.
+A method is joined to the ones that override it. Those edges are heuristic, and a
+callback Godot runs itself, like `_ready`, has none.
 
 A signal's emissions and subscriptions are joined by the signal's declaration, so
 same-named signals in different classes stay apart. Those edges are heuristic and
