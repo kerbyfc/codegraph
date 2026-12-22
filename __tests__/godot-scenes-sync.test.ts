@@ -481,7 +481,8 @@ describe('script forms', () => {
       'base.gd': 'class_name Ba\nextends Node\nvar player: Ba\nfunc a():\n\tpass',
       'player.gd': 'extends Ba\nfunc a():\n\tpass\nfunc go():\n\tplayer.a()',
     });
-    expect(edges(graph, `'calls'`)).toEqual(['calls player.gd:go -> base.gd:a']);
+    // The other edge is the override: a call of `Ba.a` may run the one in player.gd.
+    expect(edges(graph, `'calls'`)).toEqual(['calls base.gd:a -> player.gd:a', 'calls player.gd:go -> base.gd:a']);
   });
 
   it('does not read a name as its own script without class_name', async () => {

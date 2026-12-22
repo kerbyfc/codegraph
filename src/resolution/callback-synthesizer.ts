@@ -799,14 +799,26 @@ async function cppOverrideEdges(queries: QueryBuilder, ctx: ResolutionContext, o
 // is often in a `.ts` file, or the other way round.
 const IFACE_OVERRIDE_LANGS = new Set([
   'java', 'kotlin', 'csharp', 'typescript', 'tsx', 'javascript', 'jsx', 'swift', 'scala', 'go', 'rust',
-  'arkts',
+  'arkts', 'gdscript',
+]);
+/**
+ * Godot runs these itself, on the object's own class: nothing calls a base's
+ * `_ready` and lands in a subclass's, and `super()` goes the other way.
+ */
+const GODOT_CALLBACKS: ReadonlySet<string> = new Set([
+  '_init', '_static_init', '_ready', '_process', '_physics_process', '_enter_tree', '_exit_tree', '_notification',
+  '_input', '_shortcut_input', '_unhandled_input', '_unhandled_key_input', '_gui_input', '_draw',
+  '_integrate_forces', '_get', '_set', '_get_property_list', '_validate_property', '_to_string',
+  '_property_can_revert', '_property_get_revert', '_input_event', '_mouse_enter', '_mouse_exit',
+  '_get_drag_data', '_can_drop_data', '_drop_data', '_has_point', '_make_custom_tooltip',
+  '_get_configuration_warnings',
 ]);
 /**
  * Languages whose static and instance methods override only their own kind:
  * a JS/TS class's statics are inherited and overridden by the subclass's
  * statics, its instance methods by instance methods (#2761).
  */
-const STATIC_SPLIT_LANGS: ReadonlySet<string> = new Set(['typescript', 'tsx', 'javascript', 'jsx']);
+const STATIC_SPLIT_LANGS: ReadonlySet<string> = new Set(['typescript', 'tsx', 'javascript', 'jsx', 'gdscript']);
 /**
  * Whether a supertype edge out of a Go type is one of its embeddings (#2397):
  * declared, never synthesized (go-implements writes those), into a struct, an
@@ -1802,6 +1814,7 @@ async function interfaceOverrideEdges(queries: QueryBuilder, ctx: ResolutionCont
         for (const m of overloaded ? overridesOf(bm, impls) : impls) {
           if (added >= MAX_CALLBACKS_PER_CHANNEL) break;
           if (bm.id === m.id) continue;
+          if (m.language === 'gdscript' && GODOT_CALLBACKS.has(m.name)) continue;
           // A JS/TS static method overrides only a static one, and an
           // instance method only an instance one (#2761): B's `s()` and the
           // `static s()` of `class A extends B` are unrelated, and a call to
@@ -5391,7 +5404,7 @@ export const SYNTH_PASSES: SynthPassDef[] = [
   { name: 'cppEdges', gate: (has) => has('cpp'), run: (q, c, y) => cppOverrideEdges(q, c, y) },
   {
     name: 'ifaceEdges',
-    gate: (has) => has('java', 'kotlin', 'csharp', 'swift', 'scala', 'go', 'rust', 'arkts', ...JS_FAMILY),
+    gate: (has) => has('java', 'kotlin', 'csharp', 'swift', 'scala', 'go', 'rust', 'arkts', 'gdscript', ...JS_FAMILY),
     run: (q, c, y) => interfaceOverrideEdges(q, c, y),
   },
   { name: 'kotlinExpectActual', gate: (has) => has('kotlin'), run: (q, _c, y) => kotlinExpectActualEdges(q, y) },

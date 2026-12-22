@@ -45,8 +45,8 @@
 //! claims, and the reference's parse warning is added when no symbol
 //! survived (docs/design/kernel-error-trees.md, GDScript's section).
 //!
-//! One structural difference, behavior-neutral: the reference's receiver
-//! lookup (`receiverName`) climbs `.parent`, which native tree-sitter answers
+//! One structural difference, behavior-neutral: the reference's name lookup
+//! (`namedType`) climbs `.parent`, which native tree-sitter answers
 //! by descending from the root; the walker keeps the ancestors of the node it
 //! visits itself (`path`), pushed on every descent.
 
@@ -58,14 +58,40 @@ use crate::docstring::preceding_docstring_stepping_over;
 use crate::ids;
 use crate::textutil::{self as util, js_trim};
 use crate::tree::{Node, Parser};
+use std::cell::{OnceCell, RefCell};
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 /// `docstringStepOverTypes` (gdscript.ts).
 const DOCSTRING_STEP_OVER: &[&str] = &["annotation"];
+
+/// `MAX_TYPE_DEPTH` and `MAX_TYPE_PATH` (gdscript.ts): where a type path stops.
+const MAX_TYPE_DEPTH: u32 = 8;
+const MAX_TYPE_PATH: usize = 200;
+
+/// The `var` and `const` statements of one scope by name, in source order.
+type Bindings<'t> = Rc<HashMap<&'t str, Vec<Node<'t>>>>;
+
+/// `Assignments`: where another value than null is assigned to a name, and
+/// the members of anything that one is assigned to.
+#[derive(Default)]
+struct Assignments<'t> {
+    names: HashMap<&'t str, Vec<usize>>,
+    members: HashSet<&'t str>,
+}
 
 struct Scope {
     row: u32,
     kind: &'static str,
     name: String,
+}
+
+/// `madeBy`'s answer.
+#[derive(Clone, Copy, PartialEq)]
+enum Made {
+    Scene,
+    New,
+    Unknown,
 }
 
 /// The extras a node is created with (`createNode`'s `extra`). Absent fields
@@ -91,6 +117,13 @@ pub struct Walker<'t> {
     stack: Vec<Scope>,
     /// Tree ancestors of the node being visited, root first (see module doc).
     path: Vec<Node<'t>>,
+    root: Node<'t>,
+    /// `bindingsOfTree`: by scope node.
+    bindings: RefCell<HashMap<usize, Bindings<'t>>>,
+    /// `assignmentsOfTree`.
+    assignments: OnceCell<Assignments<'t>>,
+    /// `methodsOfTree`.
+    methods: OnceCell<HashSet<&'t str>>,
 }
 
 pub fn extract(file_path: &str, source: &str) -> Result<EmitOut, String> {
@@ -111,6 +144,10 @@ pub fn extract(file_path: &str, source: &str) -> Result<EmitOut, String> {
         tables: Tables::default(),
         stack: Vec::new(),
         path: Vec::new(),
+        root: tree.root_node(),
+        bindings: RefCell::default(),
+        assignments: OnceCell::new(),
+        methods: OnceCell::new(),
     };
 
     // File node (TreeSitterExtractor.extract) — no getBodyDocstring, so
@@ -209,13 +246,25 @@ fn unquote_leading(text: &str) -> String {
     text.to_string()
 }
 
-/// `/^Array\[(.+)\]$/.exec(type)?.[1]`.
-fn array_item_type(text: &str) -> Option<&str> {
-    let inner = text.strip_prefix("Array[")?.strip_suffix(']')?;
-    if inner.is_empty() || inner.contains(is_line_terminator) {
-        return None;
+/// `/^\w+$/.test(text)`.
+fn is_word(text: &str) -> bool {
+    !text.is_empty() && text.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+/// `scenePathName`: `$::Panel::Label` for `Panel/Label`.
+fn scene_path_name(node_path: &str) -> Option<String> {
+    let cleaned: String = js_trim(node_path).chars().filter(|c| *c != '%').collect();
+    let segments: Vec<&str> = cleaned.split('/').filter(|s| !s.is_empty() && *s != "." && *s != "..").collect();
+    (!segments.is_empty()).then(|| format!("$::{}", segments.join("::")))
+}
+
+/// `NAMING_ARGUMENT`: which argument holds the name of the method called.
+fn naming_argument(method: &str) -> Option<usize> {
+    match method {
+        "call" | "call_deferred" | "callv" | "rpc" => Some(0),
+        "rpc_id" => Some(1),
+        _ => None,
     }
-    Some(inner)
 }
 
 /// `/\bCONNECT_/.test(text)`.
@@ -258,6 +307,20 @@ fn named_children(node: Node) -> Vec<Node> {
 /// `argumentsOf`: the `arguments` field's named children (comments included).
 fn arguments_of(call: Node) -> Vec<Node> {
     call.child_by_field_name("arguments").map(named_children).unwrap_or_default()
+}
+
+/// `partsOf`: what an attribute joins with dots, without the comments between.
+fn parts_of(attribute: Node) -> Vec<Node> {
+    let mut parts = named_children(attribute);
+    parts.retain(|c| c.kind() != "comment");
+    parts
+}
+
+/// `operatorOf`: `is`, `is not`, `as`, `and`.
+fn operator_of(node: Node) -> String {
+    let mut cursor = node.walk();
+    let words: Vec<&str> = node.children(&mut cursor).filter(|c| !c.is_named()).map(|c| c.kind()).collect();
+    words.join(" ")
 }
 
 fn is_class_like(kind: &str) -> bool {
@@ -555,35 +618,283 @@ impl<'t> Walker<'t> {
         }
     }
 
-    /// `bindingType`: a static binding's type, or the script a preload/load names.
-    fn binding_type(&self, node: Node) -> Option<String> {
-        if let Some(t) = node.child_by_field_name("type") {
-            if t.kind() == "type" {
-                return Some(self.text(t).to_string());
-            }
+    /// `bindingType`: the script or scene a preload/load names, the declared
+    /// type, or what the value says. `anc` are `node`'s ancestors, root first,
+    /// and `body` the one a local is declared in.
+    fn binding_type(&self, node: Node<'t>, anc: &[Node<'t>], depth: u32, body: Option<Node<'t>>) -> Option<String> {
+        let ty = node.child_by_field_name("type");
+        let declared = ty.filter(|t| t.kind() == "type").map(|t| self.text(t));
+        let as_declared = || declared.map(str::to_string);
+        let Some(value) = node.child_by_field_name("value") else { return as_declared() };
+        let loaded = self.loaded_path(Some(value));
+        let script = loaded.filter(|l| l.ends_with(".gd") || l.ends_with(".tscn"));
+        let made = if loaded.is_some_and(|l| l.starts_with("uid://")) { Made::Scene } else { self.made_by(value) };
+        if declared.is_some_and(|d| script.is_none() && (made == Made::Unknown || !is_word(d))) {
+            return as_declared();
         }
-        let value = node.child_by_field_name("value");
-        if let Some(loaded) = self.loaded_path(value) {
-            if !loaded.is_empty() {
-                return Some(loaded.to_string());
-            }
+        let held = match script {
+            Some(script) => script.to_string(),
+            None => match self.type_path(Some(value), node, anc, depth + 1) {
+                Some(held) => held,
+                None => return as_declared(),
+            },
+        };
+        let is_fixed = node.kind() == "const_statement"
+            || (ty.is_some_and(|t| t.kind() == "inferred_type") && loaded.is_none() && made != Made::Scene);
+        if !is_fixed && self.may_change(node, body) {
+            return as_declared();
         }
-        let value = value?;
-        if value.kind() == "attribute" {
-            let children = named_children(value);
-            let method = children
-                .get(1)
-                .filter(|c| c.kind() == "attribute_call")
-                .and_then(|c| c.named_child(0));
-            if children.len() == 2 && children[0].kind() == "identifier" {
-                if let Some(m) = method {
-                    if self.text(m) == "new" {
-                        return Some(self.text(children[0]).to_string());
+        Some(match declared {
+            Some(declared) if script.is_none() => format!("({declared}|{held})"),
+            _ => held,
+        })
+    }
+
+    /// `madeBy`: a scene's node or instance, or a new object.
+    fn made_by(&self, value: Node<'t>) -> Made {
+        match value.kind() {
+            "get_node" => Made::Scene,
+            "call" => match value.named_child(0).map(|c| self.text(c)) {
+                Some("get_node" | "get_node_or_null") => Made::Scene,
+                _ => Made::Unknown,
+            },
+            "attribute" => {
+                let last = parts_of(value).pop().filter(|l| l.kind() == "attribute_call");
+                match last.and_then(|l| l.named_child(0)).map(|m| self.text(m)) {
+                    Some("new") => Made::New,
+                    Some("instantiate") => Made::Scene,
+                    _ => Made::Unknown,
+                }
+            }
+            _ => Made::Unknown,
+        }
+    }
+
+    /// `assignmentsOf`.
+    fn assignments(&self) -> &Assignments<'t> {
+        self.assignments.get_or_init(|| {
+            let mut found = Assignments::default();
+            let mut cursor = self.root.walk();
+            loop {
+                let node = cursor.node();
+                if node.kind() == "assignment" {
+                    let to_null = node.child_by_field_name("right").is_some_and(|r| r.kind() == "null");
+                    if let Some(left) = node.child_by_field_name("left").filter(|_| !to_null) {
+                        if left.kind() == "identifier" {
+                            found.names.entry(self.text(left)).or_default().push(node.start_byte());
+                        } else if left.kind() == "attribute" {
+                            let member = parts_of(left).pop().filter(|m| m.kind() == "identifier");
+                            found.members.extend(member.map(|m| self.text(m)));
+                        }
+                    }
+                }
+                if cursor.goto_first_child() {
+                    continue;
+                }
+                while !cursor.goto_next_sibling() {
+                    if !cursor.goto_parent() {
+                        return found;
                     }
                 }
             }
+        })
+    }
+
+    /// `mayChange`: a parameter always, a variable that the script assigns.
+    fn may_change(&self, node: Node<'t>, body: Option<Node<'t>>) -> bool {
+        let id = node.child_by_field_name("name").filter(|_| node.kind() == "variable_statement");
+        let Some(name) = id.map(|id| self.text(id)) else { return true };
+        let assignments = self.assignments();
+        let starts = assignments.names.get(name).map_or(&[][..], Vec::as_slice);
+        let Some(body) = body else { return !starts.is_empty() || assignments.members.contains(name) };
+        let after = starts.partition_point(|s| *s <= node.start_byte());
+        starts.get(after).is_some_and(|s| *s < body.end_byte())
+    }
+
+    /// `typeName`.
+    fn type_name(&self, node: Option<Node>) -> Option<String> {
+        node.filter(|n| matches!(n.kind(), "identifier" | "attribute"))
+            .map(|n| self.text(n).to_string())
+            .filter(|t| !t.is_empty())
+    }
+
+    /// `narrowedType`: what a condition that held says `name` is.
+    fn narrowed_type(&self, condition: Option<Node>, name: &str, depth: u32) -> Option<String> {
+        let condition = condition.filter(|_| depth <= MAX_TYPE_DEPTH)?;
+        if condition.kind() == "parenthesized_expression" {
+            return self.narrowed_type(condition.named_child(0), name, depth + 1);
         }
-        None
+        if condition.kind() != "binary_operator" {
+            return None;
+        }
+        let left = condition.child_by_field_name("left");
+        let right = condition.child_by_field_name("right");
+        match operator_of(condition).as_str() {
+            "and" | "&&" => self
+                .narrowed_type(right, name, depth + 1)
+                .or_else(|| self.narrowed_type(left, name, depth + 1)),
+            "is" if left.is_some_and(|l| l.kind() == "identifier" && self.text(l) == name) => self.type_name(right),
+            _ => None,
+        }
+    }
+
+    /// `bindingsIn`.
+    fn bindings_in(&self, scope: Node<'t>) -> Bindings<'t> {
+        if let Some(known) = self.bindings.borrow().get(&scope.id()) {
+            return known.clone();
+        }
+        let mut found: HashMap<&'t str, Vec<Node<'t>>> = HashMap::new();
+        for child in named_children(scope) {
+            if matches!(child.kind(), "const_statement" | "variable_statement") {
+                if let Some(id) = child.child_by_field_name("name") {
+                    found.entry(self.text(id)).or_default().push(child);
+                }
+            }
+        }
+        let found = Rc::new(found);
+        self.bindings.borrow_mut().insert(scope.id(), found.clone());
+        found
+    }
+
+    /// `namedType`: what `name` is at `at`, whose ancestors are `anc`.
+    fn named_type(&self, name: &str, at: Node<'t>, anc: &[Node<'t>], depth: u32) -> Option<String> {
+        if name == "self" || name == "super" {
+            return Some(name.to_string());
+        }
+        for k in (0..anc.len()).rev() {
+            let scope = anc[k];
+            match scope.kind() {
+                "if_statement" | "elif_clause" => {
+                    let inside = scope
+                        .child_by_field_name("body")
+                        .is_some_and(|b| at.start_byte() >= b.start_byte() && at.end_byte() <= b.end_byte());
+                    if inside {
+                        if let Some(t) = self.narrowed_type(scope.child_by_field_name("condition"), name, 0) {
+                            return Some(t);
+                        }
+                    }
+                }
+                "binary_operator" => {
+                    // `x is Foo and x.go()`: the right side runs only when the left held.
+                    let on_right =
+                        scope.child_by_field_name("right").is_some_and(|r| at.start_byte() >= r.start_byte());
+                    if on_right && matches!(operator_of(scope).as_str(), "and" | "&&") {
+                        if let Some(t) = self.narrowed_type(scope.child_by_field_name("left"), name, 0) {
+                            return Some(t);
+                        }
+                    }
+                }
+                "for_statement" => {
+                    let is_item = scope.child_by_field_name("left").is_some_and(|l| self.text(l) == name);
+                    let inside =
+                        scope.child_by_field_name("body").is_some_and(|b| at.start_byte() >= b.start_byte());
+                    if is_item && inside {
+                        if let Some(explicit) = scope.child_by_field_name("type") {
+                            return Some(self.text(explicit).to_string()).filter(|t| !t.is_empty());
+                        }
+                        let collection = scope.child_by_field_name("right");
+                        return self.type_path(collection, scope, &anc[..k], depth + 1).map(|t| format!("{t}[in]"));
+                    }
+                }
+                "function_definition" | "lambda" => {
+                    let params = scope.child_by_field_name("parameters").map(named_children).unwrap_or_default();
+                    for param in params {
+                        let id = if param.kind() == "identifier" {
+                            Some(param)
+                        } else {
+                            named_children(param).into_iter().find(|c| c.kind() == "identifier")
+                        };
+                        if id.is_some_and(|id| self.text(id) == name) {
+                            return self.binding_type(param, &anc[..=k], depth, None);
+                        }
+                    }
+                }
+                kind @ ("body" | "class_body" | "source") => {
+                    if let Some(same) = self.bindings_in(scope).get(name) {
+                        for &binding in same.iter().rev() {
+                            if kind == "body" && binding.start_byte() >= at.start_byte() {
+                                continue;
+                            }
+                            return self.binding_type(binding, &anc[..=k], depth, (kind == "body").then_some(scope));
+                        }
+                    }
+                }
+                // What an inner class does not declare is left to resolution.
+                "class_definition" => break,
+                _ => {}
+            }
+        }
+        Some(name.to_string()).filter(|n| !n.is_empty()) // a globally registered class, or an unresolved dynamic receiver
+    }
+
+    /// `typePath`: how `node` says what it is. An empty path, which only a
+    /// tree with an error makes, is none.
+    fn type_path(&self, node: Option<Node<'t>>, at: Node<'t>, anc: &[Node<'t>], depth: u32) -> Option<String> {
+        let node = node.filter(|_| depth <= MAX_TYPE_DEPTH)?;
+        match node.kind() {
+            "identifier" => self.named_type(self.text(node), at, anc, depth),
+            "parenthesized_expression" | "await_expression" => {
+                self.type_path(node.named_child(0), at, anc, depth + 1)
+            }
+            "get_node" => scene_path_name(&self.written_node_path(node)),
+            "binary_operator" if operator_of(node) == "as" => self.type_name(node.child_by_field_name("right")),
+            "conditional_expression" => {
+                let arms = ["left", "right"].map(|side| node.child_by_field_name(side));
+                let mut paths = Vec::with_capacity(2);
+                for arm in arms.into_iter().filter(|arm| arm.is_none_or(|a| a.kind() != "null")) {
+                    paths.push(self.type_path(arm, at, anc, depth + 1)?);
+                }
+                match paths.as_slice() {
+                    [] => None,
+                    [a, b] if a != b => Some(format!("({a}&{b})")),
+                    [a, ..] => Some(a.clone()),
+                }
+            }
+            "subscript" => self.type_path(node.named_child(0), at, anc, depth + 1).map(|t| format!("{t}[]")),
+            "call" => {
+                let callee = node.named_child(0).filter(|c| c.kind() == "identifier")?;
+                match self.text(callee) {
+                    "preload" | "load" => self.loaded_path(Some(node)).filter(|l| !l.is_empty()).map(str::to_string),
+                    name => self.called_path("self", name, node),
+                }
+            }
+            "attribute" => {
+                let parts = parts_of(node);
+                let mut path = self.type_path(parts.first().copied(), at, anc, depth + 1)?;
+                for member in &parts[1..] {
+                    path = self.member_path(&path, *member)?;
+                }
+                Some(path)
+            }
+            _ => None,
+        }
+    }
+
+    /// `calledPath`.
+    fn called_path(&self, path: &str, name: &str, call: Node) -> Option<String> {
+        if name == "new" {
+            return Some(path.to_string());
+        }
+        if path == "self" && matches!(name, "get_node" | "get_node_or_null") {
+            return scene_path_name(self.literal_value(arguments_of(call).first().copied(), true)?);
+        }
+        Some(format!("{path}.{name}()"))
+    }
+
+    /// `memberPath`.
+    fn member_path(&self, path: &str, member: Node) -> Option<String> {
+        if path.is_empty() || (path.len() > MAX_TYPE_PATH && path.encode_utf16().count() > MAX_TYPE_PATH) {
+            return None;
+        }
+        if member.kind() == "identifier" {
+            return Some(format!("{path}.{}", self.text(member)));
+        }
+        let name = self.text(member.named_child(0).filter(|n| n.kind() == "identifier")?);
+        match member.kind() {
+            "attribute_call" => self.called_path(path, name, member),
+            "attribute_subscript" => Some(format!("{path}.{name}[]")),
+            _ => None,
+        }
     }
 
     /// `signal_statement` / `variable_statement` / `const_statement`.
@@ -593,15 +904,7 @@ impl<'t> Walker<'t> {
         let accessors = node.child_by_field_name("setget");
         let value = node.child_by_field_name("value");
         // `const Foo = preload("foo.gd")`: the script is the binding's type.
-        // `loadedPath(value) ?? bindingType(node)`: an empty literal stops the `??`.
-        let script = if kind == "signal_statement" {
-            None
-        } else {
-            match self.loaded_path(value) {
-                Some(p) => Some(p.to_string()),
-                None => self.binding_type(node),
-            }
-        };
+        let script = if kind == "signal_statement" { None } else { self.binding_type(node, &self.path, 0, None) };
         let member = match name {
             Some(n) => {
                 let member_kind = if accessors.is_some() {
@@ -855,11 +1158,13 @@ impl<'t> Walker<'t> {
         stack_guard!();
         match node.kind() {
             "get_node" => {
-                let t = self.text(node);
-                let t = t.strip_prefix('$').unwrap_or(t);
-                let path: String = t.chars().filter(|c| *c != '"' && *c != '\'').collect();
+                let path = self.written_node_path(node);
                 self.add_node_path_ref(node, &path);
                 true
+            }
+            "identifier" => {
+                self.add_method_value(node);
+                false
             }
             "call" => {
                 self.expression_call(node);
@@ -873,13 +1178,93 @@ impl<'t> Walker<'t> {
         }
     }
 
+    /// `writtenNodePath`: `Panel/Label` for `$Panel/Label` and `$"Panel/Label"`.
+    fn written_node_path(&self, node: Node) -> String {
+        let t = self.text(node);
+        t.strip_prefix('$').unwrap_or(t).chars().filter(|c| *c != '"' && *c != '\'').collect()
+    }
+
     /// `addNodePathRef`: `$::Panel::Label` for `$Panel/Label`.
     fn add_node_path_ref(&mut self, at: Node, node_path: &str) {
-        let cleaned: String = js_trim(node_path).chars().filter(|c| *c != '%').collect();
-        let segments: Vec<&str> = cleaned.split('/').filter(|s| !s.is_empty() && *s != "." && *s != "..").collect();
-        if !segments.is_empty() {
-            let name = format!("$::{}", segments.join("::"));
+        if let Some(name) = scene_path_name(node_path) {
             self.add_ref(at, &name, "references");
+        }
+    }
+
+    /// `methodNames`: the script's methods, its inner classes' included.
+    fn method_names(&self) -> &HashSet<&'t str> {
+        self.methods.get_or_init(|| {
+            let mut names = HashSet::new();
+            let mut bodies = vec![self.root];
+            while let Some(body) = bodies.pop() {
+                for child in named_children(body) {
+                    match child.kind() {
+                        "function_definition" => names.extend(child.child_by_field_name("name").map(|n| self.text(n))),
+                        "class_definition" => bodies.extend(child.child_by_field_name("body")),
+                        _ => {}
+                    }
+                }
+            }
+            names
+        })
+    }
+
+    /// `isHandedOn`, for the node whose ancestors are `self.path`.
+    fn is_handed_on(&self, node: Node<'t>) -> bool {
+        let Some(parent) = self.path.last() else { return false };
+        match parent.kind() {
+            // `{fire = 1}`: the key is the text "fire".
+            "pair" => parent.child_by_field_name("left").is_none_or(|key| key.id() != node.id()),
+            "array" | "assignment" | "return_statement" | "variable_statement" | "const_statement" => true,
+            "arguments" => !self.path.len().checked_sub(2).and_then(|i| self.path[i].named_child(0))
+                .is_some_and(|callee| self.text(callee) == "connect"),
+            _ => false,
+        }
+    }
+
+    /// `addMethodValue`: `add_undo_method(undo)`, `[_on_a]`, `_on_b.bind(1)`.
+    fn add_method_value(&mut self, node: Node<'t>) {
+        let method = match node.kind() {
+            "identifier" => {
+                let name = self.text(node);
+                let is_method = self.method_names().contains(name)
+                    && self.is_handed_on(node)
+                    && self.named_type(name, node, &self.path, 0).as_deref() == Some(name);
+                is_method.then(|| name.to_string())
+            }
+            "attribute" => {
+                let parts = parts_of(node);
+                let last = parts.last();
+                let is_bound = last.is_some_and(|l| self.is_bind(*l));
+                let is_own = parts.len() == 2
+                    && parts[1].kind() == "identifier"
+                    && self.text(parts[0]) == "self"
+                    && self.method_names().contains(self.text(parts[1]));
+                if (is_bound || is_own) && self.is_handed_on(node) {
+                    self.callable_method(Some(node), &self.path)
+                } else {
+                    None
+                }
+            }
+            _ if self.is_handed_on(node) => self.callable_method(Some(node), &self.path),
+            _ => None,
+        };
+        if let Some(m) = method.filter(|m| !m.is_empty()) {
+            self.add_ref(node, &m, "function_ref");
+        }
+    }
+
+    /// A `.bind(...)` at the end of an attribute.
+    fn is_bind(&self, part: Node) -> bool {
+        part.kind() == "attribute_call" && part.named_child(0).is_some_and(|m| self.text(m) == "bind")
+    }
+
+    /// `addNamedCall`: `object.call_deferred("m")` calls `object.m`.
+    fn add_named_call(&mut self, site: Node, owner: &str, name: &str, args: &[Node]) {
+        let Some(at) = naming_argument(name) else { return };
+        if let Some(method) = self.string_value(args.get(at).copied()).filter(|m| !m.is_empty()) {
+            let r = if owner == "self" { method.to_string() } else { format!("{owner}.{method}") };
+            self.add_ref(site, &r, "calls");
         }
     }
 
@@ -913,7 +1298,7 @@ impl<'t> Walker<'t> {
                     self.add_signal_use(node, signal, name);
                 }
                 if name == "connect" {
-                    self.add_connect_handlers(node, &args);
+                    self.add_connect_handlers(node, &args, &[]);
                 }
             }
             "super" => {
@@ -923,14 +1308,26 @@ impl<'t> Walker<'t> {
                     self.add_ref(node, &r, "calls");
                 }
             }
-            _ => self.add_ref(node, name, "calls"),
+            "Callable" => self.add_method_value(node),
+            _ => {
+                self.add_ref(node, name, "calls");
+                self.add_named_call(node, "self", name, &args);
+            }
         }
     }
 
     fn expression_attribute(&mut self, node: Node<'t>) {
-        let children = named_children(node);
-        for i in 1..children.len() {
-            let call = children[i];
+        self.add_method_value(node);
+        let parts = parts_of(node);
+        // The path of what stands before each part, and of what stands before that.
+        let mut before: Option<String> = None;
+        let mut owner = self.type_path(parts.first().copied(), node, &self.path, 0);
+        for i in 1..parts.len() {
+            if i > 1 {
+                let next = owner.as_deref().and_then(|o| self.member_path(o, parts[i - 1]));
+                before = std::mem::replace(&mut owner, next);
+            }
+            let call = parts[i];
             if call.kind() != "attribute_call" {
                 continue;
             }
@@ -939,62 +1336,44 @@ impl<'t> Walker<'t> {
                 continue;
             }
             let name = self.text(method);
-            // A call on a call's result has no statically known receiver here.
-            let receiver = children[0];
-            let owner = self.receiver_name(receiver, node, &self.path).filter(|o| !o.is_empty());
-            // An unknown receiver or a long chain hides which signal this is, but not its handler.
-            let Some(owner) = owner.filter(|_| i <= 2) else {
+            let args = arguments_of(call);
+            // An unknown receiver hides which signal this is, but not its handler.
+            let Some(owner) = owner.as_deref() else {
                 if name == "connect" {
-                    let args = arguments_of(call);
-                    self.add_connect_handlers(call, &args);
+                    self.add_connect_handlers(call, &args, &[node]);
                 }
                 continue;
             };
-            let args = arguments_of(call);
-            // A method held as a callable: `_changed.call_deferred()`.
-            if i == 1 && (name == "call" || name == "call_deferred") && self.string_value(args.first().copied()).is_none() {
-                let r = self.text(receiver);
-                self.add_ref(call, r, "calls");
+            // A method held as a callable, or named in a string: both are filed.
+            if naming_argument(name).is_some() {
+                self.add_named_call(call, owner, name, &args);
+                let holder = parts[i - 1];
+                if holder.kind() == "identifier" && self.text(holder) != "self" {
+                    let held = self.text(holder);
+                    if i == 1 {
+                        if owner == held {
+                            self.add_ref(call, held, "calls");
+                        }
+                    } else if let Some(before) = &before {
+                        self.add_ref(call, &format!("{before}.{held}"), "calls");
+                    }
+                }
                 continue;
             }
-            // Godot 4's named RPC callable executes that method on remote peers.
-            if name == "rpc" || name == "rpc_id" {
-                let callable = if i == 1 {
-                    self.text(receiver).to_string()
-                } else {
-                    format!("{owner}.{}", self.text(children[1]))
-                };
-                self.add_ref(call, &callable, "calls");
-                continue;
-            }
-            let signal_argument = self.string_value(args.first().copied());
-            match signal_argument.filter(|s| i == 1 && (name == "emit_signal" || name == "connect") && !s.is_empty()) {
-                Some(sig) => {
-                    let signal = if owner == "self" { sig.to_string() } else { format!("{owner}.{sig}") };
+            let named = self.string_value(args.first().copied()).filter(|s| !s.is_empty());
+            match (name, named) {
+                ("emit_signal" | "connect", Some(named)) => {
+                    let signal = if owner == "self" { named.to_string() } else { format!("{owner}.{named}") };
                     self.add_signal_use(call, &signal, name);
-                    if name == "connect" {
-                        self.add_connect_handlers(call, &args);
-                    }
                 }
-                None if name == "emit" || name == "connect" => {
-                    // Three arguments are `Object.connect`: the receiver isn't a signal.
-                    if name == "emit" || args.len() < 3 {
-                        let signal = if i == 1 { owner.clone() } else { format!("{owner}.{}", self.text(children[1])) };
-                        self.add_signal_use(call, &signal, name);
-                    }
-                    if name == "connect" {
-                        self.add_connect_handlers(call, &args);
-                    }
-                }
-                None if i == 1 => {
-                    if name == "new" {
-                        self.add_ref(call, &owner, "instantiates");
-                    } else {
-                        let r = format!("{owner}.{name}");
-                        self.add_ref(call, &r, "calls");
-                    }
-                }
-                None => {}
+                // Three arguments are `Object.connect`: the receiver isn't a signal.
+                ("connect", None) if args.len() >= 3 => {}
+                ("emit" | "connect", _) => self.add_signal_use(call, owner, name),
+                ("new", _) => self.add_ref(call, owner, "instantiates"),
+                _ => self.add_ref(call, &format!("{owner}.{name}"), "calls"),
+            }
+            if name == "connect" {
+                self.add_connect_handlers(call, &args, &[node]);
             }
         }
     }
@@ -1005,126 +1384,70 @@ impl<'t> Walker<'t> {
         self.add_ref(site, &r, "references");
     }
 
-    /// `addConnectHandlers`.
-    fn add_connect_handlers(&mut self, site: Node, args: &[Node<'t>]) {
+    /// `addConnectHandlers`. `between` stands between `self.path` and `site`.
+    fn add_connect_handlers(&mut self, site: Node<'t>, args: &[Node<'t>], between: &[Node<'t>]) {
+        let mut anc = self.path.clone();
+        anc.extend(between);
+        anc.push(site);
         if self.string_value(args.first().copied()).is_some() || args.len() >= 3 {
-            self.add_handler_ref(site, args, 1);
+            self.add_handler_ref(site, args, 1, &anc);
             return;
         }
-        self.add_handler_ref(site, args, 0);
+        self.add_handler_ref(site, args, 0, &anc);
         if let Some(&second) = args.get(1) {
             if second.kind() != "integer" && !has_connect_flag(self.text(second)) {
-                self.add_handler_ref(site, args, 1);
+                self.add_handler_ref(site, args, 1, &anc);
             }
         }
     }
 
     /// `addHandlerRef`: Godot 3 names the handler in two arguments, `self, "m"`.
-    fn add_handler_ref(&mut self, site: Node, args: &[Node<'t>], at: usize) {
+    fn add_handler_ref(&mut self, site: Node, args: &[Node<'t>], at: usize, anc: &[Node<'t>]) {
         let target = args.get(at).copied();
         let godot3 = target.is_some_and(|t| t.kind() == "identifier" && self.text(t) == "self");
         let method = if godot3 {
             self.string_value(args.get(at + 1).copied()).map(str::to_string)
         } else {
-            self.callable_method(target)
+            self.callable_method(target, anc)
         };
         if let Some(m) = method.filter(|m| !m.is_empty()) {
             self.add_ref(site, &m, "function_ref");
         }
     }
 
-    /// `callableMethod`: `m`, `self.m`, either with `.bind(...)`, or `Callable(self, "m")`.
-    fn callable_method(&self, node: Option<Node>) -> Option<String> {
+    /// `callableMethod`: `m`, `self.m`, `other.m` or `Callable(other, "m")`, each
+    /// maybe with `.bind(...)`. `anc` are `node`'s ancestors.
+    fn callable_method(&self, node: Option<Node<'t>>, anc: &[Node<'t>]) -> Option<String> {
         let node = node?;
         match node.kind() {
-            "identifier" => return Some(self.text(node).to_string()),
+            "identifier" => Some(self.text(node).to_string()),
             "attribute" => {
-                let parts = named_children(node);
-                let is_self = parts.first().is_some_and(|p| self.text(*p) == "self");
-                if parts.len() == 2 && is_self && parts[1].kind() == "identifier" {
-                    return Some(format!("self.{}", self.text(parts[1])));
+                let mut parts = parts_of(node);
+                if parts.last().is_some_and(|l| self.is_bind(*l)) {
+                    parts.pop();
                 }
-                if let Some(last) = parts.last() {
-                    let binds = last.kind() == "attribute_call"
-                        && last.named_child(0).is_some_and(|m| self.text(m) == "bind");
-                    if binds {
-                        if parts.len() == 2 && parts[0].kind() == "identifier" {
-                            return Some(self.text(parts[0]).to_string());
-                        }
-                        if parts.len() == 3 && is_self && parts[1].kind() == "identifier" {
-                            return Some(format!("self.{}", self.text(parts[1])));
-                        }
-                    }
+                let method = parts.pop()?;
+                if method.kind() == "call" && parts.is_empty() {
+                    let mut inner = anc.to_vec();
+                    inner.push(node);
+                    return self.callable_method(Some(method), &inner);
                 }
+                let method = self.text(Some(method).filter(|m| m.kind() == "identifier")?);
+                let Some(first) = parts.first() else { return Some(method.to_string()) };
+                let mut owner = self.type_path(Some(*first), node, anc, 0)?;
+                for part in &parts[1..] {
+                    owner = self.member_path(&owner, *part)?;
+                }
+                Some(format!("{owner}.{method}"))
             }
             "call" if node.named_child(0).is_some_and(|c| self.text(c) == "Callable") => {
                 let args = arguments_of(node);
-                if args.first().is_some_and(|a| self.text(*a) == "self") {
-                    return self.string_value(args.get(1).copied()).map(str::to_string);
-                }
+                let method = self.string_value(args.get(1).copied()).filter(|m| !m.is_empty())?;
+                let owner = self.type_path(args.first().copied(), node, anc, 0)?;
+                Some(if owner == "self" { method.to_string() } else { format!("{owner}.{method}") })
             }
-            _ => {}
+            _ => None,
         }
-        None
-    }
-
-    /// `receiverName`: keep receiver evidence rather than reducing every
-    /// object call to a bare name. `anc` are `at`'s ancestors, root first.
-    fn receiver_name(&self, receiver: Node, at: Node, anc: &[Node<'t>]) -> Option<String> {
-        if receiver.kind() != "identifier" {
-            return None;
-        }
-        let name = self.text(receiver);
-        if name == "self" || name == "super" {
-            return Some(name.to_string());
-        }
-        let named = |node: Node, field: &str| node.child_by_field_name(field).is_some_and(|c| self.text(c) == name);
-        let mut past_class = false;
-        for k in (0..anc.len()).rev() {
-            let scope = anc[k];
-            let kind = scope.kind();
-            if kind == "for_statement" && named(scope, "left") {
-                if let Some(explicit) = scope.child_by_field_name("type") {
-                    return Some(self.text(explicit).to_string());
-                }
-                if let Some(collection) = scope.child_by_field_name("right") {
-                    if collection.kind() == "identifier" {
-                        let item = self.receiver_name(collection, scope, &anc[..k]);
-                        return item.and_then(|t| array_item_type(&t).map(str::to_string));
-                    }
-                }
-                return None;
-            }
-            if kind == "function_definition" || kind == "lambda" {
-                if let Some(params) = scope.child_by_field_name("parameters") {
-                    for param in named_children(params) {
-                        let id = if param.kind() == "identifier" {
-                            Some(param)
-                        } else {
-                            named_children(param).into_iter().find(|c| c.kind() == "identifier")
-                        };
-                        if id.is_some_and(|id| self.text(id) == name) {
-                            return self.binding_type(param);
-                        }
-                    }
-                }
-            }
-            if kind == "body" || kind == "class_body" || kind == "source" {
-                for child in named_children(scope).into_iter().rev() {
-                    if kind == "body" && child.start_byte() >= at.start_byte() {
-                        continue;
-                    }
-                    let in_view = child.kind() == "const_statement" || (child.kind() == "variable_statement" && !past_class);
-                    if in_view && named(child, "name") {
-                        return self.binding_type(child);
-                    }
-                }
-            }
-            if kind == "class_definition" {
-                past_class = true;
-            }
-        }
-        Some(name.to_string()) // a globally registered class, or an unresolved dynamic receiver
     }
 }
 
@@ -1154,9 +1477,6 @@ mod tests {
         assert_eq!(unquote_leading("\"res://a.gd\".Inner"), "res://a.gd.Inner");
         assert_eq!(unquote_leading("Node2D"), "Node2D");
         assert_eq!(unquote_leading("\"a\nb\".C"), "\"a\nb\".C");
-        assert_eq!(array_item_type("Array[Foo]"), Some("Foo"));
-        assert_eq!(array_item_type("Array[]"), None);
-        assert_eq!(array_item_type("Array[A[B]]"), Some("A[B]"));
         assert!(has_connect_flag("CONNECT_ONE_SHOT"));
         assert!(has_connect_flag("Object.CONNECT_DEFERRED"));
         assert!(!has_connect_flag("XCONNECT_A"));

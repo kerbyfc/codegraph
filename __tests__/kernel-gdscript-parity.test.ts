@@ -121,7 +121,7 @@ describe.skipIf(!kernelBuilt)('kernel GDScript extraction parity', () => {
     expect(node('field', 'Player::hit')?.decorators).toEqual(['signal']);
     expect(node('property', 'Player::hp')?.returnType).toBe('int');
     expect(node('constant', 'Player::Bullet')?.returnType).toBe('res://bullet.gd');
-    // An empty preload literal stops the `??`: no return type, no import.
+    // An empty preload literal says nothing: no return type, no import.
     expect(node('constant', 'Player::EMPTY')?.returnType).toBeUndefined();
     // A method's docstring steps over its annotation, which decorates it.
     expect(node('method', 'Player::_ready')?.docstring).toBe('A plain comment doc');
@@ -138,32 +138,80 @@ describe.skipIf(!kernelBuilt)('kernel GDScript extraction parity', () => {
     ]);
     // Receivers: a local's `new`, a typed loop item, a parameter's type, an
     // outer class's constant, and the Godot 3 handler in two arguments.
-    expect(refs).toContain('calls Bullet.fire 75');
-    expect(refs).toContain('calls Bullet.fire 96');
+    expect(refs).toContain('calls res://bullet.gd.fire 75');
+    expect(refs).toContain('calls Array[Bullet][in].fire 96');
     expect(refs).toContain('calls int.foo 118');
-    expect(refs).toContain('calls res://inner.gd.deep_call 170');
+    expect(refs).toContain('calls INNER_CONST.deep_call 170');
     expect(refs).toContain('function_ref _on_died_godot3 59');
     // A preload in a method references the file twice: from the method and the file.
     expect(result.unresolvedReferences.filter((r) => r.referenceName === 'res://scenes/level.tscn' && r.referenceKind === 'imports')).toHaveLength(2);
     // A StringName `&"…"` reads wherever a string does: the signal is named,
     // the handler in `Callable(self, &"m")` is filed and `obj.call(&"m")`
-    // stays a call of `call` on the receiver's type. A NodePath `^"…"` reads
+    // calls `m` on the receiver's type. A NodePath `^"…"` reads
     // only as a node path: `get_node(^"A/B")` references the node, while
-    // `emit_signal(^"x")` names nothing and `obj.call(^"m")` calls its receiver.
+    // `emit_signal(^"x")` names nothing and `obj.call(^"m")` names no method.
     const late = refs.filter((r) => Number(r.split(' ')[2]) >= 175);
     expect(late).toContain('references died.emit 178');
     expect(late).toContain('references hit.emit 179');
     expect(late).toContain('references state_changed.connect 180');
     expect(late).toContain('function_ref _on_died_callable_sn 184');
     expect(late).toContain('references $::A::B 186');
-    expect(late).toContain('calls Node2D.call 190');
+    expect(late).toContain('calls Node2D.method_by_string_name 190');
     expect(late).toContain('references $::Panel::Label 194');
     expect(late).toContain('references $::Panel::Unique 195');
     expect(late).toContain('references $::Sibling 196');
     expect(late.some((r) => r.endsWith(' 197'))).toBe(false);
-    expect(late).toContain('calls target 199');
+    expect(late.some((r) => r.endsWith(' 199'))).toBe(false);
     expect(late).toContain('references hit.connect 200');
     expect(late).toContain('function_ref _on_died_sn 203');
+    // Type paths: a receiver is written as how it is reached, for resolution to
+    // walk through declared types. `is` narrows its own branch and the right of
+    // an `and`, and neither `or`, `is not` nor the other branches.
+    const at = (line: number) => refs.filter((r) => r.endsWith(` ${line}`)).map((r) => r.slice(0, -` ${line}`.length));
+    const lines = read('torture.gd').split('\n');
+    const lineOf = (written: string) => lines.findIndex((l, i) => i >= 205 && l.trim() === written) + 1;
+    const calls: Record<string, string> = {
+      'game.sim.upgrades.level()': 'Game.sim.upgrades.level',
+      'sim.light()': 'Game.sim.light',
+      'made.fire()': 'self.make_gun().fire',
+      '(body as Gun).fire()': 'Gun.fire',
+      'cast.fire()': 'Guns.Heavy.fire',
+      '(await game.next_gun()).fire()': 'Game.next_gun().fire',
+      'guns[0].fire()': 'Array[Gun][].fire',
+      'game.shops[1].stock.sort()': 'Game.shops[].stock.sort',
+      'body.fire()': 'Gun.fire',
+      'body.open()': 'Shop.open',
+      'body.other()': 'Node.other',
+      'body.nope()': 'Node.nope',
+      'if body is Gun and body.fire():': 'Gun.fire',
+      'either.fire()': 'self.make_gun().fire',
+      'both.light()': '(Game.sim&Sim).light',
+      '$HUD/Score.add(1)': '$::HUD::Score.add',
+      'hud.refresh()': '(CanvasLayer|$::HUD).refresh',
+      'maker.fire()': '(Object|res://bullet.gd).fire',
+      'other.call_deferred("fire")': 'Gun.fire',
+      'other.rpc_id(1, "fire")': 'Gun.fire',
+    };
+    for (const [written, name] of Object.entries(calls)) expect(at(lineOf(written)), written).toContain(`calls ${name}`);
+    expect(at(lineOf('loops.spin()'))).toEqual([]);
+    // A value says what a binding holds only while nothing else is assigned.
+    const from = lines.findIndex((l) => l.startsWith('func reassigned'));
+    const after = (written: string) => at(lines.findIndex((l, i) => i > from && l.trim() === written) + 1);
+    for (const kept of ['kept', 'emptied', 'typed', 'three']) expect(after(`${kept}.fire()`), kept).toEqual(['calls res://bullet.gd.fire']);
+    for (const changed of ['swapped', 'outside', 'fallback', 'one']) expect(after(`${changed}.fire()`), changed).toEqual([]);
+    expect(after('two.fire()')).toEqual(['calls self.make_gun().fire']);
+    expect(after('swapped_node.fire()')).toEqual(['calls Node2D.fire']);
+    expect(after('node_kept.fire()')).toEqual(['calls $::HUD::Panel.fire']);
+    // A parameter of a method's name hides it, and a key written `k = v` is text.
+    expect(after('handed_on.call_deferred("fire")')).toEqual(['calls Gun.fire']);
+    expect(after('type_paths.call("fire")')).toEqual([]);
+    expect(after('reassigned.call_deferred("x")')).toEqual(['calls reassigned.x', 'calls reassigned']);
+    expect(after('var keys = {hidden = 1, "a": hidden, hidden: 2}')).toEqual(['function_ref hidden']);
+    // A method handed on as a value is a function_ref; a parameter is not one.
+    expect(at(lineOf('undo.add_undo_method(type_paths)'))).toContain('function_ref type_paths');
+    expect(at(lineOf('undo.add_undo_method(other.fire.bind(1))'))).toContain('function_ref Gun.fire');
+    expect(at(lineOf('undo.add_undo_method(sort_by)'))).toEqual(['calls UndoRedo.add_undo_method']);
+    expect(at(lineOf('other.fired.connect(other.reload)'))).toEqual(['references Gun.fired.connect', 'function_ref Gun.reload']);
   });
 
   it('torture_godot3.gd: Godot 3 keywords, setget and string connects', () => {

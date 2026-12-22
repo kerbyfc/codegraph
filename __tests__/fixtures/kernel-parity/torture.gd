@@ -201,3 +201,126 @@ func string_names() -> void:
 	target.emit_signal(&'died')
 	var handler := Callable(self, &"_on_hit_sn")
 	hit.connect(Callable(self, &'_on_died_sn'))
+
+
+# Type paths: what a receiver says it is, through members, calls and items.
+@onready var hud: CanvasLayer = $HUD
+@onready var panel: Panel = get_node("HUD/Panel")
+var maker: Object = Bullet.new()
+var by_uid: PackedScene = preload("uid://b1x2y3")
+var icon: Texture2D = preload("res://icon.png")
+var scene_made := preload("res://bullet.tscn").instantiate()
+var guns: Array[Gun] = []
+var by_name: Dictionary[StringName, Gun] = {}
+var loops := loops.next
+
+
+func type_paths(game: Game, body: Node, flag := true) -> Gun:
+	game.sim.upgrades.level()
+	var sim := game.sim
+	sim.light()
+	var made := make_gun(1)
+	made.fire()
+	make_gun(2).fire()
+	self.make_gun(3).barrel.clean()
+	(body as Gun).fire()
+	var cast := body as Guns.Heavy
+	cast.fire()
+	(await game.next_gun()).fire()
+	guns[0].fire()
+	guns.back().fire()
+	by_name[&"x"].fire()
+	game.shops[1].stock.sort()
+	for gun in guns:
+		gun.fire()
+	for gun in game.guns_of(self):
+		gun.fire()
+	for key in by_name:
+		key.length()
+	if body is Gun and flag:
+		body.fire()
+	elif (body is Shop) && flag:
+		body.open()
+	else:
+		body.other()
+	if body is not Gun:
+		body.nope()
+	if flag or body is Gun:
+		body.nope()
+	if body is Gun and body.fire():
+		pass
+	var either := make_gun(4) if flag else null
+	either.fire()
+	var both := game.sim if flag else Sim.new()
+	both.light()
+	$HUD/Score.add(1)
+	%Unique.show_it()
+	hud.refresh()
+	maker.fire()
+	loops.spin()
+	game . sim \
+		.light()
+	game.a.b.c.d.e.f.g.h.i.j.k.l.m.n.o.p.q.r.s.t.u.v.w.x.y.z.a1.b1.c1.d1.e1.f1.g1.h1.i1.j1.k1.l1.m1.n1.o1.p1.q1.r1.s1.t1.u1.v1.w1.x1.y1.z1.a2.b2.c2.d2.e2.f2.g2.h2.i2.j2.k2.l2.m2.n2.o2.p2.q2.r2.s2.t2.u2.v2.too_long()
+	return made
+
+
+func handed_on(other: Gun, sort_by) -> Array:
+	var undo := UndoRedo.new()
+	undo.add_do_method(handed_on.bind(other))
+	undo.add_undo_method(type_paths)
+	undo.add_undo_method(self.type_paths)
+	undo.add_undo_method(other.fire.bind(1))
+	undo.add_undo_method(sort_by)
+	other.fired.connect(other.reload)
+	other.fired.connect(other.barrel.clean.bind(2))
+	other.fired.connect(func(gun: Gun): gun.fire())
+	other.barrel.hot.emit()
+	call_deferred("type_paths")
+	other.call_deferred("fire")
+	other.rpc_id(1, "fire")
+	other.fire.rpc_id(1, "loud")
+	other.fire.callv([1])
+	var table := {"a": handed_on, "b": [type_paths]}
+	table.b = type_paths
+	return [Callable(other, "fire"), Callable(self, "handed_on")]
+
+
+# What a binding may come to hold, and names that hide a method.
+var kept = Bullet.new()
+var swapped = Bullet.new()
+var emptied = Bullet.new()
+var outside = Bullet.new()
+var swapped_node: Node2D = $HUD
+@onready var node_kept := $HUD/Panel
+
+
+func reassigned(fallback = Bullet.new(), typed := Bullet.new(), weapon_or: Gun = null):
+	swapped = Shop.new()
+	emptied = null
+	self.outside = Shop.new()
+	swapped_node = $HUD/Score
+	kept.fire()
+	swapped.fire()
+	emptied.fire()
+	outside.fire()
+	swapped_node.fire()
+	node_kept.fire()
+	fallback.fire()
+	typed.fire()
+	var one = Bullet.new()
+	one.fire()
+	one = Shop.new()
+	var two := make_gun(1)
+	two.fire()
+	two = make_gun(2)
+	var three = Bullet.new()
+	three.fire()
+
+
+func hidden(handed_on: Gun, type_paths = null):
+	handed_on.call_deferred("fire")
+	type_paths.call("fire")
+	reassigned.call_deferred("x")
+	var keys = {hidden = 1, "a": hidden, hidden: 2}
+	var bound = [Callable(handed_on, "fire").bind(1), Callable(self, "hidden").bind(keys)]
+	return bound
